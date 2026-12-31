@@ -1,0 +1,102 @@
+
+"""Processor details and status v2 (realistic: ALU/FMA ops bypass MEM stage)"""
+from dataclasses import dataclass
+STAGES = ["IF", "ID", "EX", "MEM", "WB"]
+
+@dataclass
+class Instr:
+    op: str; reads: tuple; writes: tuple; ex_unit: str  # MEM => uses MEM stage; else EX->WB direct
+
+def run(progs, max_cycles=1000000):
+    streams = [{"prog": p, "if_ptr": 0, "stages": {s: None for s in STAGES}} for p in progs]
+    wb = {}; busy = {"ALU": 0, "FMA": 0, "MEM": 0}; use = {"ALU":0,"FMA":0,"MEM":0}
+    cycle = 0
+    while cycle < max_cycles:
+        if all(s["if_ptr"] >= len(s["prog"]) and all(v is None for v in s["stages"].values()) for s in streams): break
+        c = cycle
+        # 0) complete WB, then move MEM -> WB
+        for S in streams:
+            instr = S["stages"]["WB"]
+            if instr is not None:
+                for w in instr.writes:
+                    if not w.startswith("["): wb[w] = c + 1
+                S["stages"]["WB"] = None
+            instr = S["stages"]["MEM"]
+            if instr is not None:
+                S["stages"]["MEM"] = None; S["stages"]["WB"] = instr
+        for st in ["MEM", "EX", "ID"]:
+            prev = STAGES[STAGES.index(st) - 1]
+            for S in streams:
+                instr = S["stages"][prev]
+                if instr is None: continue
+                if st == "MEM":
+                    if busy["MEM"] <= c:
+                        busy["MEM"] = c + 1; use["MEM"] += 1
+                        S["stages"][prev] = None; S["stages"][st] = instr
+                elif st == "EX":
+                    ok = all(r.startswith("[") or wb.get(r, 0) <= c for r in instr.reads)
+                    if ok and busy[instr.ex_unit] <= c:
+                        busy[instr.ex_unit] = c + 1; use[instr.ex_unit] += 1
+                        S["stages"][prev] = None
+                        if instr.ex_unit == "MEM":
+                            S["stages"][st] = instr          # LOAD/STORE: continue to MEM stage
+                        else:
+                            S["stages"]["WB"] = instr        # ALU/FMA: skip MEM entirely
+                else:  # st == "ID": unconditional move IF -> ID
+                    S["stages"][prev] = None; S["stages"][st] = instr
+        for S in streams:
+            if S["stages"]["ID"] is None and S["if_ptr"] < len(S["prog"]):
+                S["stages"]["IF"] = S["prog"][S["if_ptr"]]; S["if_ptr"] += 1
+        cycle += 1
+    return cycle, use
+
+def stream(ops): return [Instr(op, tuple(r), tuple(w), u) for op, r, w, u in ops]
+LOAD  = lambda k: ("LOAD",  [f"[D{k}]"],      [f"r{k}_0"], "MEM")
+FSUB  = lambda k, a, b, w: ("FSUB", [a, b], [w], "ALU")
+FMA   = lambda k, a, b, w: ("FMA",  [a, b[0], b[1]] if False else [a]+list(b), [w], "FMA")
+STORE = lambda k, a: ("STORE", [a], [f"[D{k}]"], "MEM")
+
+print("=== Exp A: LATENCY (dependent chain length L -> cycles) ===")
+for L in [1, 2, 4, 8, 16]:
+    ops = [LOAD(0)]
+    prev = "r0_0"
+    for i in range(L):
+        ops.append(FSUB(0, prev, "0.05", f"r0_a{i}")); prev = f"r0_a{i}"
+    ops.append(STORE(0, prev))
+    cyc, _ = run([stream(ops)])
+    print(f"  L={L:>2}: {cyc:>3} cycles")
+
+print()
+print("=== Exp B: THROUGHPUT (N independent streams) ===")
+for N in [1, 2, 4, 8, 16, 32]:
+    progs = [stream([LOAD(k), FSUB(k, f"r{k}_0", "0.05", f"r{k}_1"),
+                     ("FMA", [f"r{k}_1","0.4","0.6"], [f"r{k}_2"], "FMA"), STORE(k, f"r{k}_2")]) for k in range(N)]
+    cyc, use = run(progs)
+    print(f"  N={N:>2}: {cyc:>4} cycles | use: {use}")
+
+print()
+print("=== Exp C1: ALU-only throughput (2 independent FSUB per stream) ===")
+for N in [1, 2, 4, 8, 16]:
+    progs = [stream([FSUB(k, f"r{k}_0", "0.1", f"r{k}_1"), FSUB(k, f"r{k}_5", "0.1", f"r{k}_2")]) for k in range(N)]
+    cyc, use = run(progs)
+    print(f"  N={N:>2}: {cyc:>4} cycles | ALU uses: {use['ALU']}")
+
+print()
+print("=== Exp C2: FMA-only throughput ===")
+for N in [1, 2, 4, 8, 16]:
+    progs = [stream([("FMA",[f"r{k}_0","0.4","0.6"],[f"r{k}_1"],"FMA"),
+                     ("FMA",[f"r{k}_5","0.4","0.6"],[f"r{k}_2"],"FMA")]) for k in range(N)]
+    cyc, use = run(progs)
+    print(f"  N={N:>2}: {cyc:>4} cycles | FMA uses: {use['FMA']}")
+
+print()
+print("=== Exp C3: MIXED - if ALU & FMA share one port, slope doubles ===")
+for N in [1, 2, 4, 8, 16]:
+    progs = []
+    for k in range(N):
+        progs.append(stream([FSUB(2*k, f"r{2*k}_0", "0.1", f"r{2*k}_1"),
+                             FSUB(2*k, f"r{2*k}_5", "0.1", f"r{2*k}_2")]))
+        progs.append(stream([("FMA",[f"r{2*k+1}_0","0.4","0.6"],[f"r{2*k+1}_1"],"FMA"),
+                             ("FMA",[f"r{2*k+1}_5","0.4","0.6"],[f"r{2*k+1}_2"],"FMA")]))
+    cyc, use = run(progs)
+    print(f"  N={N:>2} pairs: {cyc:>4} cycles | use: {use}")
